@@ -172,6 +172,9 @@ pub struct Chart {
     pub bar_width: i64,
     pub chart_width: i64,
     pub lead_px: i64,
+    /// Where the current time falls, when it is inside the chart.
+    #[serde(default)]
+    pub now_px: Option<f64>,
     pub weeks: Vec<Week>,
     pub sessions: Vec<Session>,
     pub bars: Vec<Bar>,

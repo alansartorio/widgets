@@ -67,6 +67,7 @@ pub fn draw(chart: &Chart, hover: Option<usize>, ctx: &cairo::Context) {
     const NORD8: (f64, f64, f64) = (0.533, 0.753, 0.816); // session left border
     const NORD9: (f64, f64, f64) = (0.506, 0.631, 0.757); // bar fill (secondary)
     const NORD10: (f64, f64, f64) = (0.369, 0.506, 0.675); // banded session bg
+    const NORD12: (f64, f64, f64) = (0.816, 0.529, 0.439); // current time
 
     // The drawing area is sized to chart_width × (CHART_HEIGHT + LABEL_HEIGHT).
     // Bars occupy the top BARS_HEIGHT; labels sit in the strip below.
@@ -215,6 +216,18 @@ pub fn draw(chart: &Chart, hover: Option<usize>, ctx: &cairo::Context) {
             NORD4,
             alpha,
         );
+    }
+
+    // --- Current time (on top of everything) ---
+    if let Some(now) = chart.now_px {
+        let bottom = if chart.range == "day" {
+            SESSION_BOTTOM
+        } else {
+            bars_bottom
+        };
+        ctx.set_source_rgba(NORD12.0, NORD12.1, NORD12.2, 1.0);
+        ctx.rectangle(now - 1.0, bars_top, 2.0, bottom);
+        ctx.fill().ok();
     }
 }
 

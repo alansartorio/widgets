@@ -421,6 +421,9 @@ pub fn query_chart(db: &Connection, source: &str, view: &View) -> Result<Chart> 
         bar_width,
         chart_width,
         lead_px,
+        now_px: Some(Local::now())
+            .filter(|now| (chart_start..chart_end).contains(now))
+            .map(across),
         weeks,
         sessions,
         bars,
