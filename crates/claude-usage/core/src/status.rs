@@ -131,6 +131,52 @@ fn usage(
     finish(u)
 }
 
+/// The ChatGPT pool: the mean of its accounts, resetting when the first of
+/// them does.
+fn pool(accounts: &[Usage], cache: &Cache, now: DateTime<Local>) -> Usage {
+    let counted: Vec<&Usage> = accounts.iter().filter(|a| a.ok).collect();
+    let Some(first) = counted.first().copied().or(accounts.first()) else {
+        return Usage::default();
+    };
+    if counted.is_empty() {
+        return finish(Usage {
+            source: CHATGPT_PREFIX.into(),
+            label: "ChatGPT".into(),
+            ..first.clone()
+        });
+    }
+    let n = counted.len() as f64;
+    let mean = |f: fn(&Usage) -> i64| {
+        (counted.iter().map(|a| f(a) as f64).sum::<f64>() / n).round() as i64
+    };
+    let next_reset = |f: fn(&UsageReading) -> Option<&str>, format: &str| {
+        counted
+            .iter()
+            .filter_map(|a| cache.get(&a.source))
+            .filter_map(|(_, r)| f(r).and_then(local))
+            .filter(|t| *t > now)
+            .min()
+            .map(|t| t.format(format).to_string())
+            .unwrap_or_default()
+    };
+    let stale = counted.iter().find(|a| a.stale);
+    finish(Usage {
+        source: CHATGPT_PREFIX.into(),
+        label: format!("ChatGPT (mean of {})", counted.len()),
+        configured: true,
+        ok: true,
+        stale: stale.is_some(),
+        expired: stale.is_some_and(|a| a.expired),
+        status: stale.map_or(0, |a| a.status),
+        fetched_at: stale.map_or(first.fetched_at.clone(), |a| a.fetched_at.clone()),
+        session: mean(|a| a.session),
+        weekly: mean(|a| a.weekly),
+        session_reset: next_reset(|r| r.session_resets_at.as_deref(), "%H:%M"),
+        weekly_reset: next_reset(|r| r.weekly_resets_at.as_deref(), "%b %d"),
+        ..Default::default()
+    })
+}
+
 /// `cache` must already hold this poll's fresh readings.
 pub fn build(poll: &Poll, cache: &Cache, now: DateTime<Local>) -> UsageStatus {
     let outcome = |source: &str| {
@@ -186,19 +232,7 @@ pub fn build(poll: &Poll, cache: &Cache, now: DateTime<Local>) -> UsageStatus {
         .map(|s| usage(s, &label(s, s), outcome(s), cache, now))
         .collect();
 
-    let chatgpt = accounts
-        .iter()
-        .filter(|a| a.ok)
-        .min_by_key(|a| (a.stale, a.session.max(a.weekly), a.session))
-        .or(accounts.first())
-        .map(|best| {
-            finish(Usage {
-                source: CHATGPT_PREFIX.into(),
-                label: format!("ChatGPT ({})", best.label),
-                ..best.clone()
-            })
-        })
-        .unwrap_or_default();
+    let chatgpt = pool(&accounts, cache, now);
 
     let summaries = [&claude, &glm, &chatgpt];
     let shown = summaries.iter().filter(|u| u.configured);
@@ -301,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_shows_the_account_with_most_room() {
+    fn the_pool_is_the_mean_of_its_accounts() {
         let now = Local.with_ymd_and_hms(2026, 12, 19, 12, 0, 0).unwrap();
         let mut cache = Cache::new();
         for (source, session) in [("chatgpt-2", 64.0), ("chatgpt-3", 5.0), ("chatgpt-4", 0.0)] {
@@ -320,8 +354,10 @@ mod tests {
         };
         let status = build(&poll, &cache, now);
         assert_eq!(status.accounts.len(), 3);
-        assert_eq!(status.chatgpt.label, "ChatGPT (chatgpt-3)");
-        assert_eq!(status.chatgpt.session, 5);
-        assert!(!status.chatgpt.stale);
+        assert_eq!(status.chatgpt.label, "ChatGPT (mean of 3)");
+        assert_eq!((status.chatgpt.session, status.chatgpt.weekly), (23, 10));
+        assert_eq!(status.chatgpt.session_reset, "14:00");
+        // chatgpt-4 is only cached, so the mean is partly stale.
+        assert!(status.chatgpt.stale && status.chatgpt.expired);
     }
 }

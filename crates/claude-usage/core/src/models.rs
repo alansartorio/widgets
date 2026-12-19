@@ -49,8 +49,7 @@ pub struct Usage {
 /// What the eww pill reads.
 ///
 /// `failed` is the CLI's own fallback for not reaching the daemon at all.
-/// `chatgpt` is the pool summary: the account in `accounts` with the most
-/// room left, which is the one pi would use next.
+/// `chatgpt` is the pool summary: the mean of `accounts`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct UsageStatus {
     pub failed: bool,
