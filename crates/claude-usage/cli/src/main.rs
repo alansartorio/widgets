@@ -37,7 +37,7 @@ use claude_usage_core::{
 /// `fallback_matches_struct` below is what keeps the two in step; note
 /// `doCheck = false` in flake.nix, so it runs in the devshell (`cargo test`),
 /// not in the nix build.
-const FALLBACK: &str = r#"{"failed":true,"polled_at":"","peak":0,"level":"","tooltip":"","claude":{"source":"","label":"","configured":false,"ok":false,"stale":false,"expired":false,"status":0,"fetched_at":"","session":0,"weekly":0,"session_reset":"","weekly_reset":"","level":"","line":""},"glm":{"source":"","label":"","configured":false,"ok":false,"stale":false,"expired":false,"status":0,"fetched_at":"","session":0,"weekly":0,"session_reset":"","weekly_reset":"","level":"","line":""},"chatgpt":{"source":"","label":"","configured":false,"ok":false,"stale":false,"expired":false,"status":0,"fetched_at":"","session":0,"weekly":0,"session_reset":"","weekly_reset":"","level":"","line":""},"accounts":[]}"#;
+const FALLBACK: &str = r#"{"failed":true,"polled_at":"","peak":0,"level":"","tooltip":"","claude":{"source":"","label":"","configured":false,"ok":false,"stale":false,"expired":false,"status":0,"fetched_at":"","session":0,"weekly":0,"session_reset":"","weekly_reset":"","level":"","line":""},"glm":{"source":"","label":"","configured":false,"ok":false,"stale":false,"expired":false,"status":0,"fetched_at":"","session":0,"weekly":0,"session_reset":"","weekly_reset":"","level":"","line":""},"chatgpt":{"source":"","label":"","configured":false,"ok":false,"stale":false,"expired":false,"status":0,"fetched_at":"","session":0,"weekly":0,"session_reset":"","weekly_reset":"","level":"","line":""},"accounts":[],"inactive":[]}"#;
 
 /// How long `tail` waits before dialling a daemon that wasn't there.
 const RECONNECT_DELAY: Duration = Duration::from_secs(10);

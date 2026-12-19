@@ -236,9 +236,25 @@ fn poll_auth(auth: Option<&PiAuth>) -> Vec<Polled> {
 }
 
 /// Poll every subscription in the file, refreshing it once if any was rejected.
-pub fn poll(creds: &Credentials, force_refresh: bool) -> Vec<Polled> {
-    let auth = creds.read().and_then(|t| parse(&t));
+/// Drop the subscriptions `skip` names, so they are never asked for.
+fn without(mut auth: PiAuth, skip: &dyn Fn(&str) -> bool) -> PiAuth {
+    if skip(GLM_SOURCE) {
+        auth.glm = None;
+    }
+    auth.chatgpt.retain(|a| !skip(&a.source));
+    auth
+}
+
+pub fn poll(creds: &Credentials, force_refresh: bool, skip: &dyn Fn(&str) -> bool) -> Vec<Polled> {
+    let read = || {
+        creds
+            .read()
+            .and_then(|t| parse(&t))
+            .map(|a| without(a, skip))
+    };
+    let auth = read();
     let mut results = poll_auth(auth.as_ref());
+    results.retain(|p| !skip(&p.source));
 
     let rejected = results
         .iter()
@@ -249,7 +265,7 @@ pub fn poll(creds: &Credentials, force_refresh: bool) -> Vec<Polled> {
             .map_err(|e| tracing::warn!("pi: credentials refresh: {e:#}"))
             .is_ok()
     {
-        let auth = creds.read().and_then(|t| parse(&t));
+        let auth = read();
         let fresh = auth.as_ref().map(|auth| {
             let retry = PiAuth {
                 glm: auth

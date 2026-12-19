@@ -195,7 +195,8 @@ pub fn build(poll: &Poll, cache: &Cache, now: DateTime<Local>) -> UsageStatus {
     };
     let known = |source: &str| outcome(source).is_some() || cache.contains_key(source);
 
-    let claude = if poll.claude_configured {
+    let off = |source: &str| poll.disabled.covers(source);
+    let claude = if poll.claude_configured && !off(claude::SOURCE) {
         usage(
             claude::SOURCE,
             claude::LABEL,
@@ -206,7 +207,7 @@ pub fn build(poll: &Poll, cache: &Cache, now: DateTime<Local>) -> UsageStatus {
     } else {
         Usage::default()
     };
-    let glm = if known(pi::GLM_SOURCE) {
+    let glm = if known(pi::GLM_SOURCE) && !off(pi::GLM_SOURCE) {
         usage(
             pi::GLM_SOURCE,
             &label(pi::GLM_SOURCE, pi::GLM_LABEL),
@@ -223,7 +224,7 @@ pub fn build(poll: &Poll, cache: &Cache, now: DateTime<Local>) -> UsageStatus {
         .iter()
         .map(|p| &p.source)
         .chain(cache.keys())
-        .filter(|s| pi::is_chatgpt(s))
+        .filter(|s| pi::is_chatgpt(s) && !off(s))
         .collect();
     sources.sort();
     sources.dedup();
@@ -255,6 +256,25 @@ pub fn build(poll: &Poll, cache: &Cache, now: DateTime<Local>) -> UsageStatus {
     }
     tooltip.push(format!("polled {}", now.format("%H:%M")));
 
+    let mut inactive: Vec<Usage> = cache
+        .iter()
+        .filter(|(source, _)| off(source))
+        .map(|(source, (label, _))| {
+            let mut u = usage(source, label, None, cache, now);
+            u.expired = false;
+            u.level = String::new();
+            u.line = format!("{label}: inactive, last seen {}", u.fetched_at);
+            u
+        })
+        .collect();
+    inactive.sort_by_key(|u| {
+        (
+            u.source != claude::SOURCE,
+            u.source != pi::GLM_SOURCE,
+            u.source.clone(),
+        )
+    });
+
     UsageStatus {
         failed: false,
         polled_at: now.format("%H:%M").to_string(),
@@ -265,13 +285,14 @@ pub fn build(poll: &Poll, cache: &Cache, now: DateTime<Local>) -> UsageStatus {
         glm,
         chatgpt,
         accounts,
+        inactive,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::poll::Polled;
+    use crate::poll::{Disabled, Polled};
     use chrono::{Duration, TimeZone};
 
     fn reading(at: DateTime<Local>, session: f64, resets_in: Duration) -> UsageReading {
@@ -305,6 +326,7 @@ mod tests {
         );
         let poll = Poll {
             claude_configured: true,
+            disabled: Disabled::default(),
             results: vec![polled("claude", Outcome::Expired)],
         };
         let status = build(&poll, &cache, now);
@@ -327,6 +349,7 @@ mod tests {
         );
         let poll = Poll {
             claude_configured: false,
+            disabled: Disabled::default(),
             results: vec![polled("glm", Outcome::Failed(0))],
         };
         let status = build(&poll, &cache, now);
@@ -346,6 +369,7 @@ mod tests {
         }
         let poll = Poll {
             claude_configured: false,
+            disabled: Disabled::default(),
             results: vec![
                 polled("chatgpt-2", Outcome::Fresh(cache["chatgpt-2"].1.clone())),
                 polled("chatgpt-3", Outcome::Fresh(cache["chatgpt-3"].1.clone())),
@@ -359,5 +383,36 @@ mod tests {
         assert_eq!(status.chatgpt.session_reset, "14:00");
         // chatgpt-4 is only cached, so the mean is partly stale.
         assert!(status.chatgpt.stale && status.chatgpt.expired);
+    }
+
+    #[test]
+    fn disabled_sources_leave_the_bar_but_keep_their_history() {
+        let now = Local.with_ymd_and_hms(2026, 12, 19, 12, 0, 0).unwrap();
+        let mut cache = Cache::new();
+        for source in ["claude", "chatgpt-2", "chatgpt-3"] {
+            cache.insert(
+                source.into(),
+                (source.into(), reading(now, 40.0, Duration::hours(2))),
+            );
+        }
+        let poll = Poll {
+            claude_configured: true,
+            disabled: Disabled(vec!["chatgpt".into()]),
+            results: vec![polled("claude", Outcome::Fresh(cache["claude"].1.clone()))],
+        };
+        let status = build(&poll, &cache, now);
+        assert!(status.claude.configured);
+        assert!(!status.chatgpt.configured && status.accounts.is_empty());
+        assert!(!status.tooltip.contains("chatgpt"));
+        let inactive: Vec<_> = status.inactive.iter().map(|u| u.source.as_str()).collect();
+        assert_eq!(inactive, ["chatgpt-2", "chatgpt-3"]);
+        assert_eq!(status.inactive[0].session, 40);
+
+        let only_one = Disabled(vec!["chatgpt-3".into()]);
+        assert!(
+            only_one.covers("chatgpt-3")
+                && !only_one.covers("chatgpt-2")
+                && !only_one.covers("chatgpt")
+        );
     }
 }

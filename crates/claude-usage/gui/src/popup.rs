@@ -71,7 +71,12 @@ impl Popup {
         let label = self
             .status
             .as_ref()
-            .and_then(|s| s.sources().into_iter().find(|u| u.source == self.source))
+            .and_then(|s| {
+                s.sources()
+                    .into_iter()
+                    .chain(&s.inactive)
+                    .find(|u| u.source == self.source)
+            })
             .map_or(self.source.as_str(), |u| u.label.as_str());
         match self.chart() {
             Some(chart) => format!("{label} · {}", chart.title),
@@ -300,7 +305,13 @@ impl Component for Popup {
         };
         let source = status
             .as_ref()
-            .and_then(|s| s.sources().first().map(|u| u.source.clone()))
+            .and_then(|s| {
+                s.sources()
+                    .first()
+                    .copied()
+                    .or(s.inactive.first())
+                    .map(|u| u.source.clone())
+            })
             .unwrap_or_else(|| "claude".into());
 
         let today = View::today();
@@ -317,12 +328,27 @@ impl Component for Popup {
 
         let widgets = view_output!();
         if let Some(status) = &model.status {
-            for (row, usage) in status.sources().into_iter().enumerate() {
-                let button = source_row(&widgets.sources, row as i32, usage);
+            let active = status.sources();
+            let mut row = 0;
+            for (usage, inactive) in active
+                .iter()
+                .map(|u| (*u, false))
+                .chain(status.inactive.iter().map(|u| (u, true)))
+            {
+                if inactive && row == active.len() as i32 {
+                    let header = gtk::Label::new(Some("inactive"));
+                    header.set_xalign(0.0);
+                    header.add_css_class("usage-group");
+                    header.add_css_class("widgets-dim");
+                    widgets.sources.attach(&header, 0, row, 6, 1);
+                    row += 1;
+                }
+                let button = source_row(&widgets.sources, row, usage, inactive);
                 let source = usage.source.clone();
                 let sender = sender.clone();
                 button.connect_clicked(move |_| sender.input(PopupMsg::Source(source.clone())));
                 model.buttons.push((usage.source.clone(), button));
+                row += 1;
             }
         }
         model.mark_selected();
@@ -372,7 +398,7 @@ impl Component for Popup {
 }
 
 /// One subscription's row in the table: a button to chart it, then its numbers.
-fn source_row(grid: &gtk::Grid, row: i32, usage: &Usage) -> gtk::Button {
+fn source_row(grid: &gtk::Grid, row: i32, usage: &Usage, inactive: bool) -> gtk::Button {
     let button = gtk::Button::with_label(&usage.label);
     button.add_css_class("widgets-button");
     button.set_halign(gtk::Align::Start);
@@ -392,7 +418,9 @@ fn source_row(grid: &gtk::Grid, row: i32, usage: &Usage) -> gtk::Button {
             reset(&usage.session_reset),
             format!("7d {}%", usage.weekly),
             reset(&usage.weekly_reset),
-            if usage.stale {
+            if inactive {
+                format!("last seen {}", usage.fetched_at)
+            } else if usage.stale {
                 format!("cached {}", usage.fetched_at)
             } else {
                 String::new()

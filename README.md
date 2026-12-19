@@ -71,6 +71,7 @@ services.claude-usage = {
   socketGroupMembers = [ "alice" ];
   tokenRefreshCommand = "ssh -o BatchMode=yes workstation cat .claude/.credentials.json";
   piAuthRefreshCommand = "ssh -o BatchMode=yes workstation pi";   # GLM + ChatGPT, from pi's auth.json
+  disabled = [ "chatgpt" ];   # stop polling it; history stays in the popup as inactive
 };
 ```
 

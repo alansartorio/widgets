@@ -62,6 +62,8 @@ pub struct UsageStatus {
     pub glm: Usage,
     pub chatgpt: Usage,
     pub accounts: Vec<Usage>,
+    /// Disabled sources that still have history, for the popup only.
+    pub inactive: Vec<Usage>,
 }
 
 impl UsageStatus {

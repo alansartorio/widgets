@@ -26,6 +26,7 @@ const USAGE: &str = r#"
     .widgets-head .widgets-button { margin-right: 6px; }
     .usage-sources .widgets-button { padding: 1px 10px; }
     .usage-cell { font-size: 12px; }
+    .usage-group { font-size: 11px; margin-top: 6px; }
     .usage-divider { background-color: alpha(#d8dee9, 0.15); min-height: 1px; }
     .usage-cell.high { color: #ebcb8b; }
     .usage-cell.critical { color: #bf616a; }

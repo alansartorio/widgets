@@ -99,6 +99,17 @@ in
       '';
     };
 
+    disabled = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "chatgpt" ];
+      description = ''
+        Subscriptions to stop polling and hide from the bar: `claude`, `glm`,
+        `chatgpt` (every account) or one account like `chatgpt-4`. Their
+        history stays in the popup under "inactive".
+      '';
+    };
+
     pollInterval = lib.mkOption {
       type = lib.types.ints.positive;
       default = 300;
@@ -162,6 +173,7 @@ in
         environment = {
           CLAUDE_USAGE_REFRESH_COMMAND = cfg.tokenRefreshCommand;
           CLAUDE_USAGE_PI_REFRESH_COMMAND = cfg.piAuthRefreshCommand;
+          CLAUDE_USAGE_DISABLED = lib.concatStringsSep "," cfg.disabled;
           CLAUDE_USAGE_POLL_INTERVAL = toString cfg.pollInterval;
         };
       };
