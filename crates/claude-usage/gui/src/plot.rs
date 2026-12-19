@@ -70,6 +70,18 @@ pub fn draw(chart: &Chart, hover: Option<usize>, ctx: &cairo::Context) {
 
     // The drawing area is sized to chart_width × (CHART_HEIGHT + LABEL_HEIGHT).
     // Bars occupy the top BARS_HEIGHT; labels sit in the strip below.
+    // A panel under everything, so the axis outside any window still has a frame.
+    ctx.set_source_rgba(NORD0.0, NORD0.1, NORD0.2, 0.3);
+    round_rect(
+        ctx,
+        0.0,
+        0.0,
+        chart.chart_width as f64,
+        (CHART_HEIGHT + LABEL_HEIGHT) as f64,
+        5.0,
+    );
+    ctx.fill().ok();
+
     let bars_top = 0.0_f64;
     let bars_bottom = BARS_HEIGHT as f64;
     let label_top = bars_bottom;

@@ -247,6 +247,11 @@ impl Component for Popup {
                     add_css_class: "usage-sources",
                     set_column_spacing: 10,
                     set_row_spacing: 4,
+                },
+
+                gtk::Separator {
+                    add_css_class: "usage-divider",
+                    set_margin_top: 10,
                     set_margin_bottom: 10,
                 },
 
