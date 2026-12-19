@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use chrono::{Duration, NaiveDate};
 use claude_usage_core::client;
-use claude_usage_core::models::{Chart, Usage, UsageStatus, View};
+use claude_usage_core::models::{ALL, Chart, Usage, UsageStatus, View};
 use claude_usage_core::paths::{ClaudeUsagePaths, Paths};
 use claude_usage_core::proto::{Request, Response};
 use relm4::gtk;
@@ -22,7 +22,7 @@ use crate::ui;
 
 pub struct Popup {
     paths: Paths,
-    /// Which subscription is charted.
+    /// Which subscription is charted, or [`ALL`] for all of them stacked.
     source: String,
     /// The daemon's current numbers, for the table above the chart.
     status: Option<UsageStatus>,
@@ -77,7 +77,14 @@ impl Popup {
                     .chain(&s.inactive)
                     .find(|u| u.source == self.source)
             })
-            .map_or(self.source.as_str(), |u| u.label.as_str());
+            .map_or(
+                if self.source == ALL {
+                    "All"
+                } else {
+                    self.source.as_str()
+                },
+                |u| u.label.as_str(),
+            );
         match self.chart() {
             Some(chart) => format!("{label} · {}", chart.title),
             None => format!("{label} · no answer"),
@@ -109,6 +116,11 @@ impl Popup {
     /// How wide the canvas has to be, which the daemon decided when it chose a
     /// bar width. Without an explicit width the drawing area is allocated 0px and
     /// nothing appears.
+    fn height(&self) -> i32 {
+        self.chart()
+            .map_or(CHART_HEIGHT + LABEL_HEIGHT, plot::height)
+    }
+
     fn width(&self) -> i32 {
         self.chart().map_or(0, |chart| chart.chart_width as i32)
     }
@@ -264,7 +276,8 @@ impl Component for Popup {
                 gtk::DrawingArea {
                     add_css_class: "usage-chart",
                     set_halign: gtk::Align::Center,
-                    set_content_height: CHART_HEIGHT + LABEL_HEIGHT,
+                    #[watch]
+                    set_content_height: model.height(),
                     #[watch]
                     set_content_width: model.width(),
                     // Follows the hovered bar, so the pointer sets one piece of
@@ -303,16 +316,7 @@ impl Component for Popup {
             Ok(Response::Status(status)) => Some(status),
             _ => None,
         };
-        let source = status
-            .as_ref()
-            .and_then(|s| {
-                s.sources()
-                    .first()
-                    .copied()
-                    .or(s.inactive.first())
-                    .map(|u| u.source.clone())
-            })
-            .unwrap_or_else(|| "claude".into());
+        let source = ALL.to_string();
 
         let today = View::today();
         let mut model = Popup {
@@ -329,13 +333,21 @@ impl Component for Popup {
         let widgets = view_output!();
         if let Some(status) = &model.status {
             let active = status.sources();
-            let mut row = 0;
+            let colours = plot::colours(active.iter().map(|u| u.source.as_str()));
+            let all = gtk::Button::with_label("All");
+            all.add_css_class("widgets-button");
+            all.set_halign(gtk::Align::Start);
+            widgets.sources.attach(&all, 0, 0, 1, 1);
+            let all_sender = sender.clone();
+            all.connect_clicked(move |_| all_sender.input(PopupMsg::Source(ALL.to_string())));
+            model.buttons.push((ALL.to_string(), all));
+            let mut row = 1;
             for (usage, inactive) in active
                 .iter()
                 .map(|u| (*u, false))
                 .chain(status.inactive.iter().map(|u| (u, true)))
             {
-                if inactive && row == active.len() as i32 {
+                if inactive && row == active.len() as i32 + 1 {
                     let header = gtk::Label::new(Some("inactive"));
                     header.set_xalign(0.0);
                     header.add_css_class("usage-group");
@@ -343,7 +355,11 @@ impl Component for Popup {
                     widgets.sources.attach(&header, 0, row, 6, 1);
                     row += 1;
                 }
-                let button = source_row(&widgets.sources, row, usage, inactive);
+                let colour = (!inactive)
+                    .then(|| colours.get(row as usize - 1))
+                    .flatten()
+                    .copied();
+                let button = source_row(&widgets.sources, row, usage, inactive, colour);
                 let source = usage.source.clone();
                 let sender = sender.clone();
                 button.connect_clicked(move |_| sender.input(PopupMsg::Source(source.clone())));
@@ -398,8 +414,22 @@ impl Component for Popup {
 }
 
 /// One subscription's row in the table: a button to chart it, then its numbers.
-fn source_row(grid: &gtk::Grid, row: i32, usage: &Usage, inactive: bool) -> gtk::Button {
+fn source_row(
+    grid: &gtk::Grid,
+    row: i32,
+    usage: &Usage,
+    inactive: bool,
+    colour: Option<(f64, f64, f64)>,
+) -> gtk::Button {
     let button = gtk::Button::with_label(&usage.label);
+    // The dot is the legend for the combined chart.
+    if let (Some(colour), Some(label)) = (colour, button.child().and_downcast::<gtk::Label>()) {
+        label.set_markup(&format!(
+            "<span foreground=\"{}\">●</span> {}",
+            plot::hex(colour),
+            gtk::glib::markup_escape_text(&usage.label)
+        ));
+    }
     button.add_css_class("widgets-button");
     button.set_halign(gtk::Align::Start);
     button.set_tooltip_text(Some(&usage.line));

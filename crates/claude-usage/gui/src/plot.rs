@@ -15,6 +15,52 @@
 use claude_usage_core::models::Chart;
 use relm4::gtk::cairo;
 
+type Rgb = (f64, f64, f64);
+
+/// Each subscription's colour in the combined chart: a hue per provider, and a
+/// shade per account within it. `sources` in the order the popup lists them.
+pub fn colours<'a>(sources: impl IntoIterator<Item = &'a str>) -> Vec<Rgb> {
+    let mut seen: Vec<&str> = Vec::new();
+    sources
+        .into_iter()
+        .map(|source| {
+            let provider = match source {
+                "claude" => "claude",
+                "glm" => "glm",
+                s if s.starts_with("chatgpt") => "chatgpt",
+                _ => "other",
+            };
+            let nth = seen.iter().filter(|p| **p == provider).count();
+            seen.push(provider);
+            let base: Rgb = match provider {
+                "claude" => (0.816, 0.529, 0.439),  // nord12
+                "glm" => (0.706, 0.557, 0.678),     // nord15
+                "chatgpt" => (0.639, 0.745, 0.549), // nord14
+                _ => (0.506, 0.631, 0.757),         // nord9
+            };
+            let mix = |t: f64, to: f64| {
+                (
+                    base.0 + (to - base.0) * t,
+                    base.1 + (to - base.1) * t,
+                    base.2 + (to - base.2) * t,
+                )
+            };
+            match nth % 4 {
+                0 => base,
+                1 => mix(0.35, 0.0),
+                2 => mix(0.4, 1.0),
+                _ => mix(0.6, 0.0),
+            }
+        })
+        .collect()
+}
+
+/// `#rrggbb`, for the legend dots in the table's markup.
+pub fn hex((r, g, b): Rgb) -> String {
+    let byte = |v: f64| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+    format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b))
+}
+
 /// Chart body dimensions, matching the eww popup this replaced. The label strip
 /// holds three rows: the bar labels, the session percentages under them, and the
 /// weekly percentages under those.
@@ -33,6 +79,16 @@ const WEEK_LABEL_DAY: f64 = 40.0;
 const WEEK_LABEL_MONTH: f64 = 34.0;
 /// How far a weekly rectangle reaches past its own label's baseline.
 const WEEK_LABEL_ROOM: f64 = 6.0;
+
+/// How tall the canvas is: the combined chart has no session or weekly rows
+/// under its bar labels.
+pub fn height(chart: &Chart) -> i32 {
+    if chart.series.is_empty() {
+        CHART_HEIGHT + LABEL_HEIGHT
+    } else {
+        BARS_HEIGHT + 16
+    }
+}
 
 /// Which bar column an x coordinate falls in.
 ///
@@ -67,7 +123,7 @@ pub fn draw(chart: &Chart, hover: Option<usize>, ctx: &cairo::Context) {
     const NORD8: (f64, f64, f64) = (0.533, 0.753, 0.816); // session left border
     const NORD9: (f64, f64, f64) = (0.506, 0.631, 0.757); // bar fill (secondary)
     const NORD10: (f64, f64, f64) = (0.369, 0.506, 0.675); // banded session bg
-    const NORD12: (f64, f64, f64) = (0.816, 0.529, 0.439); // current time
+    const NORD11: (f64, f64, f64) = (0.749, 0.380, 0.416); // current time
 
     // The drawing area is sized to chart_width × (CHART_HEIGHT + LABEL_HEIGHT).
     // Bars occupy the top BARS_HEIGHT; labels sit in the strip below.
@@ -78,7 +134,7 @@ pub fn draw(chart: &Chart, hover: Option<usize>, ctx: &cairo::Context) {
         0.0,
         0.0,
         chart.chart_width as f64,
-        (CHART_HEIGHT + LABEL_HEIGHT) as f64,
+        height(chart) as f64,
         5.0,
     );
     ctx.fill().ok();
@@ -186,6 +242,7 @@ pub fn draw(chart: &Chart, hover: Option<usize>, ctx: &cairo::Context) {
 
     // --- Bars layer (front) ---
     let bw = chart.bar_width as f64;
+    let series = colours(chart.series.iter().map(|(source, _)| source.as_str()));
     for (i, bar) in chart.bars.iter().enumerate() {
         let bx = i as f64 * bw;
 
@@ -197,10 +254,31 @@ pub fn draw(chart: &Chart, hover: Option<usize>, ctx: &cairo::Context) {
             // The bar slot has 2px margin on each side (matching eww
             // .usage-bar-slot).
             let is_hovered = chart.range == "month" && hover == Some(i) && !bar.date.is_empty();
-            let fill = if is_hovered { NORD10 } else { NORD9 };
-            ctx.set_source_rgba(fill.0, fill.1, fill.2, 1.0);
-            round_rect(ctx, bx + 2.0, bars_bottom - h, bw - 4.0, h, 3.0);
-            ctx.fill().ok();
+            if bar.stack.is_empty() {
+                let fill = if is_hovered { NORD10 } else { NORD9 };
+                ctx.set_source_rgba(fill.0, fill.1, fill.2, 1.0);
+                round_rect(ctx, bx + 2.0, bars_bottom - h, bw - 4.0, h, 3.0);
+                ctx.fill().ok();
+            } else {
+                // Segments clipped to the bar's rounded outline, bottom up.
+                let sum: f64 = bar.stack.iter().sum();
+                ctx.save().ok();
+                round_rect(ctx, bx + 2.0, bars_bottom - h, bw - 4.0, h, 3.0);
+                ctx.clip();
+                let mut y = bars_bottom;
+                for (value, colour) in bar.stack.iter().zip(&series) {
+                    let seg = if sum > 0.0 { value / sum * h } else { 0.0 };
+                    ctx.set_source_rgba(colour.0, colour.1, colour.2, 1.0);
+                    ctx.rectangle(bx + 2.0, y - seg, bw - 4.0, seg);
+                    ctx.fill().ok();
+                    y -= seg;
+                }
+                if is_hovered {
+                    ctx.set_source_rgba(NORD6.0, NORD6.1, NORD6.2, 0.25);
+                    ctx.paint().ok();
+                }
+                ctx.restore().ok();
+            }
         }
 
         // A gap's label is dimmed rather than dropped: the hour still happened,
@@ -220,12 +298,12 @@ pub fn draw(chart: &Chart, hover: Option<usize>, ctx: &cairo::Context) {
 
     // --- Current time (on top of everything) ---
     if let Some(now) = chart.now_px {
-        let bottom = if chart.range == "day" {
+        let bottom = if chart.range == "day" && chart.series.is_empty() {
             SESSION_BOTTOM
         } else {
             bars_bottom
         };
-        ctx.set_source_rgba(NORD12.0, NORD12.1, NORD12.2, 1.0);
+        ctx.set_source_rgba(NORD11.0, NORD11.1, NORD11.2, 1.0);
         ctx.rectangle(now - 1.0, bars_top, 2.0, bottom);
         ctx.fill().ok();
     }

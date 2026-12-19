@@ -304,6 +304,7 @@ pub fn query_chart(db: &Connection, source: &str, view: &View) -> Result<Chart> 
                     Some(_) => String::new(),
                     None => start.format("%Y-%m-%d").to_string(),
                 },
+                stack: Vec::new(),
             }
         })
         .collect();
@@ -427,6 +428,67 @@ pub fn query_chart(db: &Connection, source: &str, view: &View) -> Result<Chart> 
         weeks,
         sessions,
         bars,
+        series: Vec::new(),
+    })
+}
+
+/// Every subscription in `sources` (`(source, label)`) stacked into one chart.
+/// Sessions and weekly windows are per subscription, so this has neither.
+pub fn query_combined(db: &Connection, sources: &[(String, String)], view: &View) -> Result<Chart> {
+    let charts = sources
+        .iter()
+        .map(|(source, _)| query_chart(db, source, view))
+        .collect::<Result<Vec<_>>>()?;
+    let Some(first) = charts.first() else {
+        return query_chart(db, crate::models::ALL, view);
+    };
+
+    let totals: Vec<f64> = (0..first.bars.len())
+        .map(|i| charts.iter().map(|c| c.bars[i].value).sum())
+        .collect();
+    let peak = totals.iter().copied().fold(0.0_f64, f64::max);
+    let bars = first
+        .bars
+        .iter()
+        .enumerate()
+        .map(|(i, bar)| {
+            let gap = charts.iter().all(|c| c.bars[i].gap);
+            let when = bar.tooltip.split(" · ").next().unwrap_or_default();
+            let parts: Vec<String> = charts
+                .iter()
+                .zip(sources)
+                .filter(|(c, _)| c.bars[i].value > 0.0)
+                .map(|(c, (_, label))| format!("{label} {:.1}%", c.bars[i].value))
+                .collect();
+            Bar {
+                label: bar.label.clone(),
+                value: (totals[i] * 10.0).round() / 10.0,
+                pct: if peak > 0.0 {
+                    (totals[i] / peak * 100.0).round() as i64
+                } else {
+                    0
+                },
+                gap,
+                date: bar.date.clone(),
+                tooltip: match (gap, parts.is_empty()) {
+                    (true, _) => format!("{when} · —"),
+                    (false, true) => format!("{when} · 0%"),
+                    (false, false) => format!("{when}\n{}", parts.join("\n")),
+                },
+                stack: charts.iter().map(|c| c.bars[i].value).collect(),
+            }
+        })
+        .collect();
+
+    Ok(Chart {
+        total: (totals.iter().sum::<f64>() * 10.0).round() / 10.0,
+        peak: (peak * 10.0).round() / 10.0,
+        lead_px: 0,
+        weeks: Vec::new(),
+        sessions: Vec::new(),
+        bars,
+        series: sources.to_vec(),
+        ..first.clone()
     })
 }
 
@@ -499,5 +561,33 @@ mod tests {
         assert_eq!(chart.sessions.len(), 1);
         let px_at_905 = (9.0 * 60.0 + 5.0) / (24.0 * 60.0) * chart.chart_width as f64;
         assert_eq!(chart.lead_px, px_at_905.round() as i64);
+    }
+
+    #[test]
+    fn combined_stacks_each_source() {
+        let db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+        let ten = midnight(day) + Duration::hours(10);
+        let reset = (ten + Duration::hours(4)).to_rfc3339();
+        for (source, rises) in [("claude", [1.0, 4.0]), ("glm", [2.0, 3.0])] {
+            for (step, session) in rises.into_iter().enumerate() {
+                let reading = UsageReading {
+                    at: (ten + Duration::minutes(10 * step as i64)).timestamp(),
+                    session,
+                    weekly: 1.0,
+                    session_resets_at: Some(reset.clone()),
+                    weekly_resets_at: None,
+                };
+                record(&db, source, source, &reading).unwrap();
+            }
+        }
+        let sources = [("claude".into(), "Claude".into()), ("glm".into(), "GLM".into())];
+        let chart = query_combined(&db, &sources, &View::Day(day)).unwrap();
+        assert_eq!(chart.bars[10].stack, [3.0, 1.0]);
+        assert_eq!(chart.bars[10].value, 4.0);
+        assert!(chart.bars[9].gap);
+        assert!(chart.sessions.is_empty() && chart.weeks.is_empty());
+        assert_eq!(chart.series.len(), 2);
     }
 }

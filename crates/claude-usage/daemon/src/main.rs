@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use claude_usage_core::{
     db,
-    models::UsageStatus,
+    models::{ALL, UsageStatus},
     paths::{ClaudeUsagePaths, Paths},
     poll,
     proto::{MAX_FRAME, Request, Response, SOCKET_MODE},
@@ -305,8 +305,22 @@ fn handle(req: &Request, state: &Arc<State>) -> Response {
             Response::Status(snapshot)
         }
         Request::Chart { source, view } => {
+            let sources: Vec<(String, String)> = state
+                .status
+                .lock()
+                .unwrap()
+                .snapshot
+                .sources()
+                .into_iter()
+                .map(|u| (u.source.clone(), u.label.clone()))
+                .collect();
             let conn = state.db.lock().unwrap();
-            match db::query_chart(&conn, source, view) {
+            let chart = if source == ALL {
+                db::query_combined(&conn, &sources, view)
+            } else {
+                db::query_chart(&conn, source, view)
+            };
+            match chart {
                 Ok(chart) => Response::Chart(chart),
                 Err(e) => Response::Error(format!("chart: {e:#}")),
             }

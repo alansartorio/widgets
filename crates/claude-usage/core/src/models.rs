@@ -108,6 +108,9 @@ pub struct Bar {
     /// Empty in the day view, where a bar is an hour already shown.
     pub date: String,
     pub tooltip: String,
+    /// The combined chart's share of `value` per entry of [`Chart::series`],
+    /// bottom up. Empty on a single subscription's chart.
+    pub stack: Vec<f64>,
 }
 
 /// One 5-hour window as a rectangle drawn behind the bars, measured in pixels
@@ -173,9 +176,13 @@ pub struct Chart {
     pub chart_width: i64,
     pub lead_px: i64,
     /// Where the current time falls, when it is inside the chart.
-    #[serde(default)]
     pub now_px: Option<f64>,
     pub weeks: Vec<Week>,
     pub sessions: Vec<Session>,
     pub bars: Vec<Bar>,
+    /// The subscriptions stacked in each bar, as `(source, label)`.
+    pub series: Vec<(String, String)>,
 }
+
+/// The source name that asks for every active subscription stacked together.
+pub const ALL: &str = "all";
