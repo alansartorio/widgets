@@ -216,11 +216,17 @@ pub fn query_chart(db: &Connection, source: &str, view: &View) -> Result<Chart> 
 
     // Dedup window starts: the endpoint returns the same reset with sub-second
     // jitter, so round to the minute and merge anything within 15 minutes.
-    let window_of = |resets_at: &str| window_start(resets_at, SESSION_LENGTH);
+    // At 0% ChatGPT reports a reset of now + 5h that slides with every poll:
+    // no window has opened yet.
+    let window_of = |session: f64, resets_at: &Option<String>| {
+        resets_at
+            .as_deref()
+            .filter(|_| session > 0.0)
+            .and_then(|r| window_start(r, SESSION_LENGTH))
+    };
     let mut window_starts: Vec<DateTime<Local>> = readings
         .iter()
-        .filter_map(|(_, _, r)| r.as_deref())
-        .filter_map(window_of)
+        .filter_map(|(_, session, r)| window_of(*session, r))
         .collect();
     window_starts.sort();
     window_starts.dedup();
@@ -235,9 +241,7 @@ pub fn query_chart(db: &Connection, source: &str, view: &View) -> Result<Chart> 
 
         if let (Some(rise), Some(window)) = (
             rise,
-            resets_at
-                .as_deref()
-                .and_then(window_of)
+            window_of(*session, resets_at)
                 .map(|start| window_starts.partition_point(|known| *known <= start))
                 .filter(|idx| *idx > 0),
         ) {
@@ -324,12 +328,14 @@ pub fn query_chart(db: &Connection, source: &str, view: &View) -> Result<Chart> 
             if end <= chart_start || *start >= chart_end {
                 continue;
             }
-            let left = across(*start);
             let right = across(end);
             if sessions.is_empty() {
-                lead_px = left.round() as i64;
-                cursor = left;
+                lead_px = across(*start).round() as i64;
+                cursor = across(*start);
             }
+            // Rectangles sit end to end, so an overlap is cut off the later
+            // one instead of pushing it past its real start.
+            let left = across(*start).max(cursor);
             let gap = (left - cursor).round().max(0.0) as i64;
             let width = (right - left).round().max(1.0) as i64;
             let burned_here = window_burn.get(index).copied().unwrap_or(0.0);
@@ -350,7 +356,7 @@ pub fn query_chart(db: &Connection, source: &str, view: &View) -> Result<Chart> 
                     end.format("%H:%M")
                 ),
             });
-            cursor = right;
+            cursor = right.max(cursor);
         }
     }
 
@@ -458,5 +464,37 @@ mod tests {
         let latest = super::latest(&db).unwrap();
         assert_eq!(latest.len(), 2);
         assert_eq!(latest["glm"].1.at, 200);
+    }
+
+    #[test]
+    fn idle_sliding_resets_open_no_session() {
+        let db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+        let at = |h: u32, m: u32| {
+            midnight(day) + Duration::hours(h.into()) + Duration::minutes(m.into())
+        };
+        let real_reset = at(14, 5).to_rfc3339();
+        for step in 0..30 {
+            let t = at(8, 0) + Duration::minutes(5 * step);
+            let idle = t < at(9, 5);
+            let reading = UsageReading {
+                at: t.timestamp(),
+                session: if idle { 0.0 } else { step as f64 },
+                weekly: 1.0,
+                session_resets_at: Some(if idle {
+                    (t + SESSION_LENGTH).to_rfc3339()
+                } else {
+                    real_reset.clone()
+                }),
+                weekly_resets_at: None,
+            };
+            record(&db, "chatgpt-2", "Work", &reading).unwrap();
+        }
+
+        let chart = query_chart(&db, "chatgpt-2", &View::Day(day)).unwrap();
+        assert_eq!(chart.sessions.len(), 1);
+        let px_at_905 = (9.0 * 60.0 + 5.0) / (24.0 * 60.0) * chart.chart_width as f64;
+        assert_eq!(chart.lead_px, px_at_905.round() as i64);
     }
 }
