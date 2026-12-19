@@ -206,7 +206,7 @@ pub fn chatgpt_reading(body: &Value) -> Option<UsageReading> {
         weekly: weekly.map(used).unwrap_or(0.0),
         // An unused window's reset is just now + its length.
         session_resets_at: Some(session).filter(|w| used(w) > 0.0).and_then(reset_at),
-        weekly_resets_at: weekly.and_then(reset_at),
+        weekly_resets_at: weekly.filter(|w| used(w) > 0.0).and_then(reset_at),
     })
 }
 

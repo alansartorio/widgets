@@ -54,32 +54,64 @@ fn weekly_windows(
     source: &str,
     from: DateTime<Local>,
     to: DateTime<Local>,
-) -> Result<Vec<(DateTime<Local>, f64)>> {
+) -> Result<Vec<(DateTime<Local>, DateTime<Local>, f64)>> {
     let mut query = db.prepare(
-        "SELECT min(weekly_resets_at), max(weekly)
+        "SELECT min(weekly_resets_at), max(weekly), max(at)
          FROM readings
          WHERE source = ?3 AND at >= ?1 AND at < ?2 AND weekly_resets_at IS NOT NULL
+           AND weekly > 0
          GROUP BY substr(weekly_resets_at, 1, 16)",
     )?;
-    let mut windows: Vec<(DateTime<Local>, f64)> = query
+    let mut windows: Vec<(DateTime<Local>, f64, i64)> = query
         .query_map(
             rusqlite::params![from.timestamp(), to.timestamp(), source],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, f64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            },
         )?
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
-        .filter_map(|(stamp, used)| window_start(&stamp, WEEK_LENGTH).map(|start| (start, used)))
+        .filter_map(|(stamp, used, last)| {
+            window_start(&stamp, WEEK_LENGTH).map(|start| (start, used, last))
+        })
         .collect();
-    windows.sort_by_key(|(start, _)| *start);
+    windows.sort_by_key(|(start, _, _)| *start);
 
-    let mut merged: Vec<(DateTime<Local>, f64)> = Vec::new();
-    for (start, used) in windows {
+    let mut merged: Vec<(DateTime<Local>, f64, i64)> = Vec::new();
+    for (start, used, last) in windows {
         match merged.last_mut() {
-            Some((known, most)) if start - *known < JITTER => *most = most.max(used),
-            _ => merged.push((start, used)),
+            Some((known, most, seen)) if start - *known < JITTER => {
+                *most = most.max(used);
+                *seen = (*seen).max(last);
+            }
+            _ => merged.push((start, used, last)),
         }
     }
-    Ok(merged)
+
+    // A provider can reset the week early. Any reading after a window's last
+    // one, and before its nominal end, belongs to something else: it ended there.
+    let mut later = db.prepare(
+        "SELECT EXISTS(SELECT 1 FROM readings WHERE source = ?1 AND at > ?2 AND at < ?3)",
+    )?;
+    merged
+        .into_iter()
+        .map(|(start, used, last)| {
+            let nominal = start + WEEK_LENGTH;
+            let cut: bool = later.query_row(
+                rusqlite::params![source, last, nominal.timestamp()],
+                |row| row.get(0),
+            )?;
+            let end = match DateTime::from_timestamp(last, 0) {
+                Some(last) if cut => last.with_timezone(&Local).min(nominal),
+                _ => nominal,
+            };
+            Ok((start, end, used))
+        })
+        .collect()
 }
 
 /// Create the schema if it doesn't exist, moving the Claude-only `usage`
@@ -369,8 +401,8 @@ pub fn query_chart(db: &Connection, source: &str, view: &View) -> Result<Chart> 
     // is the window's own.
     let weeks: Vec<Week> = weekly
         .iter()
-        .filter_map(|(start, used)| {
-            let end = *start + WEEK_LENGTH;
+        .filter_map(|(start, end, used)| {
+            let end = *end;
             if end <= chart_start || *start >= chart_end {
                 return None;
             }
@@ -564,6 +596,39 @@ mod tests {
     }
 
     #[test]
+    fn an_early_weekly_reset_ends_the_week_and_idle_resets_open_none() {
+        let db = Connection::open_in_memory().unwrap();
+        init(&db).unwrap();
+        let day = NaiveDate::from_ymd_opt(2026, 12, 19).unwrap();
+        let at = |h: i64, m: i64| midnight(day) + Duration::hours(h) + Duration::minutes(m);
+        let old_reset = (at(0, 0) + Duration::days(6)).to_rfc3339();
+        let new_reset = (at(21, 0) + WEEK_LENGTH).to_rfc3339();
+        for step in 0..60 {
+            let t = at(17, 0) + Duration::minutes(5 * step);
+            let (weekly, reset) = match t {
+                t if t < at(19, 0) => (50.0, old_reset.clone()),
+                t if t < at(21, 0) => (0.0, (t + WEEK_LENGTH).to_rfc3339()),
+                _ => (2.0, new_reset.clone()),
+            };
+            let reading = UsageReading {
+                at: t.timestamp(),
+                session: 0.0,
+                weekly,
+                session_resets_at: None,
+                weekly_resets_at: Some(reset),
+            };
+            record(&db, "chatgpt-2", "Work", &reading).unwrap();
+        }
+        let chart = query_chart(&db, "chatgpt-2", &View::Day(day)).unwrap();
+        assert_eq!(chart.weeks.len(), 2);
+        let (old, new) = (&chart.weeks[0], &chart.weeks[1]);
+        let px = |h: f64| (h / 24.0 * chart.chart_width as f64).round() as i64;
+        assert!(old.closes);
+        assert_eq!(old.x + old.width, px(18.0 + 55.0 / 60.0));
+        assert_eq!(new.x, px(21.0));
+    }
+
+    #[test]
     fn combined_stacks_each_source() {
         let db = Connection::open_in_memory().unwrap();
         init(&db).unwrap();
@@ -582,7 +647,10 @@ mod tests {
                 record(&db, source, source, &reading).unwrap();
             }
         }
-        let sources = [("claude".into(), "Claude".into()), ("glm".into(), "GLM".into())];
+        let sources = [
+            ("claude".into(), "Claude".into()),
+            ("glm".into(), "GLM".into()),
+        ];
         let chart = query_combined(&db, &sources, &View::Day(day)).unwrap();
         assert_eq!(chart.bars[10].stack, [3.0, 1.0]);
         assert_eq!(chart.bars[10].value, 4.0);
