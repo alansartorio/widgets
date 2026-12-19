@@ -11,7 +11,7 @@ crates/
     http/       GET and POST over nixpkgs' libcurl, status and body back
     gtkui/      layer-shell placement, single-instance, the Nord palette
     holidays/   Argentine feriados, the override file, working-day arithmetic
-  claude-usage/ core + daemon + cli + gui   — API usage, a system service
+  claude-usage/ core + daemon + cli + gui   — Claude, GLM and ChatGPT plan usage, a system service
   timers/       core + daemon + cli + gui   — named countdown timers
   kimai/        api + core + cli + gui      — time tracking, no daemon
   calendar/     gui                         — the month, with feriados
@@ -70,8 +70,12 @@ services.claude-usage = {
   enable = true;
   socketGroupMembers = [ "alice" ];
   tokenRefreshCommand = "ssh -o BatchMode=yes workstation cat .claude/.credentials.json";
+  piAuthRefreshCommand = "ssh -o BatchMode=yes workstation pi";   # GLM + ChatGPT, from pi's auth.json
 };
 ```
+
+The daemon keeps showing a subscription's last numbers, marked stale, while its
+token is dead; a 5h or 7d window whose reset has passed reads 0.
 
 Every module defaults its own packages from this flake, so nothing has to name
 a derivation. `homeManagerModules.{timers,kimai,calendar,hass}` and

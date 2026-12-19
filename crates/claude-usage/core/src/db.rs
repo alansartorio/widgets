@@ -11,6 +11,7 @@ use chrono::{DateTime, Duration, Local, NaiveDate, TimeZone, Timelike};
 use rusqlite::Connection;
 
 use crate::models::{Bar, Chart, Session, UsageReading, View, Week};
+use crate::status::Cache;
 
 /// How long the two kinds of window run for. A reset stamp minus one of these
 /// is when that window opened.
@@ -50,19 +51,21 @@ fn window_start(resets_at: &str, length: Duration) -> Option<DateTime<Local>> {
 /// 15-minute merge then happens here, as it does for sessions.
 fn weekly_windows(
     db: &Connection,
+    source: &str,
     from: DateTime<Local>,
     to: DateTime<Local>,
 ) -> Result<Vec<(DateTime<Local>, f64)>> {
     let mut query = db.prepare(
         "SELECT min(weekly_resets_at), max(weekly)
-         FROM usage
-         WHERE at >= ?1 AND at < ?2 AND weekly_resets_at IS NOT NULL
+         FROM readings
+         WHERE source = ?3 AND at >= ?1 AND at < ?2 AND weekly_resets_at IS NOT NULL
          GROUP BY substr(weekly_resets_at, 1, 16)",
     )?;
     let mut windows: Vec<(DateTime<Local>, f64)> = query
-        .query_map([from.timestamp(), to.timestamp()], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
-        })?
+        .query_map(
+            rusqlite::params![from.timestamp(), to.timestamp(), source],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?)),
+        )?
         .collect::<Result<Vec<_>, _>>()?
         .into_iter()
         .filter_map(|(stamp, used)| window_start(&stamp, WEEK_LENGTH).map(|start| (start, used)))
@@ -79,17 +82,41 @@ fn weekly_windows(
     Ok(merged)
 }
 
-/// Create the schema if it doesn't exist.
+/// Create the schema if it doesn't exist, moving the Claude-only `usage`
+/// table of older versions into `readings`.
 pub fn init(db: &Connection) -> Result<()> {
     db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS usage (
-            at                INTEGER PRIMARY KEY,
+        "BEGIN;
+        CREATE TABLE IF NOT EXISTS readings (
+            source            TEXT NOT NULL,
+            at                INTEGER NOT NULL,
             session           REAL NOT NULL,
             weekly            REAL NOT NULL,
             session_resets_at TEXT,
-            weekly_resets_at  TEXT
-        );",
+            weekly_resets_at  TEXT,
+            PRIMARY KEY (source, at)
+        );
+        CREATE TABLE IF NOT EXISTS sources (
+            source TEXT PRIMARY KEY,
+            label  TEXT NOT NULL
+        );
+        COMMIT;",
     )?;
+    let legacy: bool = db.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'usage'",
+        [],
+        |row| row.get::<_, i64>(0).map(|n| n > 0),
+    )?;
+    if legacy {
+        db.execute_batch(
+            "BEGIN;
+            INSERT OR IGNORE INTO readings
+                SELECT 'claude', at, session, weekly, session_resets_at, weekly_resets_at FROM usage;
+            INSERT OR IGNORE INTO sources VALUES ('claude', 'Claude');
+            DROP TABLE usage;
+            COMMIT;",
+        )?;
+    }
     Ok(())
 }
 
@@ -103,13 +130,19 @@ pub fn open(path: &std::path::Path) -> Result<Connection> {
     Ok(db)
 }
 
-/// Append a reading. `INSERT OR REPLACE` on the `at` primary key means a
-/// re-poll within the same second overwrites the first, which is harmless.
-pub fn record(db: &Connection, reading: &UsageReading) -> Result<()> {
+/// Append a reading. A re-poll within the same second overwrites the first.
+pub fn record(db: &Connection, source: &str, label: &str, reading: &UsageReading) -> Result<()> {
     db.execute(
-        "INSERT OR REPLACE INTO usage (at, session, weekly, session_resets_at, weekly_resets_at)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO sources (source, label) VALUES (?1, ?2)
+         ON CONFLICT (source) DO UPDATE SET label = excluded.label",
+        rusqlite::params![source, label],
+    )?;
+    db.execute(
+        "INSERT OR REPLACE INTO readings
+            (source, at, session, weekly, session_resets_at, weekly_resets_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         rusqlite::params![
+            source,
             reading.at,
             reading.session,
             reading.weekly,
@@ -120,9 +153,34 @@ pub fn record(db: &Connection, reading: &UsageReading) -> Result<()> {
     Ok(())
 }
 
-/// Compute the chart for a day or the last 30 days. This is a direct port of
-/// the old `claude-usage-history` script's algorithm.
-pub fn query_chart(db: &Connection, view: &View) -> Result<Chart> {
+/// The newest reading of every source, to show while its endpoint is down.
+pub fn latest(db: &Connection) -> Result<Cache> {
+    let mut query = db.prepare(
+        "SELECT r.source, coalesce(s.label, r.source), r.at, r.session, r.weekly,
+                r.session_resets_at, r.weekly_resets_at
+         FROM readings r LEFT JOIN sources s USING (source)
+         WHERE r.at = (SELECT max(at) FROM readings WHERE source = r.source)",
+    )?;
+    let rows = query.query_map([], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            (
+                row.get::<_, String>(1)?,
+                UsageReading {
+                    at: row.get(2)?,
+                    session: row.get(3)?,
+                    weekly: row.get(4)?,
+                    session_resets_at: row.get(5)?,
+                    weekly_resets_at: row.get(6)?,
+                },
+            ),
+        ))
+    })?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// Compute one source's chart for a day or the last 30 days.
+pub fn query_chart(db: &Connection, source: &str, view: &View) -> Result<Chart> {
     let today = Local::now().date_naive();
     let (day, buckets, bucket): (Option<NaiveDate>, i64, Duration) = match view {
         View::Day(d) => (Some(*d), 24, Duration::hours(1)),
@@ -143,13 +201,14 @@ pub fn query_chart(db: &Connection, view: &View) -> Result<Chart> {
     // earlier reading to measure its rise against.
     let mut query = db.prepare(
         "SELECT at, session, session_resets_at
-         FROM usage WHERE at >= ?1 AND at < ?2 ORDER BY at",
+         FROM readings WHERE source = ?3 AND at >= ?1 AND at < ?2 ORDER BY at",
     )?;
     let readings: Vec<(i64, f64, Option<String>)> = query
         .query_map(
-            [
+            rusqlite::params![
                 (chart_start - SESSION_LENGTH).timestamp(),
                 (chart_end + SESSION_LENGTH).timestamp(),
+                source,
             ],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?
@@ -200,7 +259,12 @@ pub fn query_chart(db: &Connection, view: &View) -> Result<Chart> {
 
     // Weekly windows come from their own query, not from `readings`: see
     // [`weekly_windows`].
-    let weekly = weekly_windows(db, chart_start - WEEK_LENGTH, chart_end + WEEK_LENGTH)?;
+    let weekly = weekly_windows(
+        db,
+        source,
+        chart_start - WEEK_LENGTH,
+        chart_end + WEEK_LENGTH,
+    )?;
 
     let peak = burned.iter().copied().fold(0.0_f64, f64::max);
     let bars: Vec<Bar> = (0..buckets)
@@ -362,4 +426,37 @@ fn midnight(day: NaiveDate) -> DateTime<Local> {
         .from_local_datetime(&day.and_hms_opt(0, 0, 0).expect("midnight exists"))
         .earliest()
         .expect("midnight falls somewhere in the day")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_claude_only_table_moves_into_readings() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE usage (at INTEGER PRIMARY KEY, session REAL NOT NULL, weekly REAL NOT NULL,
+                                 session_resets_at TEXT, weekly_resets_at TEXT);
+             INSERT INTO usage VALUES (100, 12.0, 3.0, NULL, NULL);",
+        )
+        .unwrap();
+        init(&db).unwrap();
+        init(&db).unwrap();
+        let latest = latest(&db).unwrap();
+        assert_eq!(latest["claude"].0, "Claude");
+        assert_eq!(latest["claude"].1.session, 12.0);
+
+        let reading = UsageReading {
+            at: 200,
+            session: 1.0,
+            weekly: 2.0,
+            session_resets_at: None,
+            weekly_resets_at: None,
+        };
+        record(&db, "glm", "GLM", &reading).unwrap();
+        let latest = super::latest(&db).unwrap();
+        assert_eq!(latest.len(), 2);
+        assert_eq!(latest["glm"].1.at, 200);
+    }
 }

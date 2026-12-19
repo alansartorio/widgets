@@ -2,8 +2,8 @@
 //!
 //! Threads, std only:
 //!   - main: a poll loop (every 5 min, or `CLAUDE_USAGE_POLL_INTERVAL` seconds)
-//!     that hits the endpoint, records to the DB, and publishes the result as
-//!     the new shared status.
+//!     that polls every configured provider, records to the DB, and publishes
+//!     the result as the new shared status.
 //!   - listener: accepts connections on the control socket.
 //!   - one per connection: answers `Status` and `Chart` and closes, or, for
 //!     `Subscribe`, stays alive pushing a frame per poll.
@@ -21,10 +21,12 @@ use std::thread;
 use std::time::Duration;
 
 use claude_usage_core::{
-    api::{self, UsageStatusSnapshot},
     db,
+    models::UsageStatus,
     paths::{ClaudeUsagePaths, Paths},
+    poll,
     proto::{MAX_FRAME, Request, Response, SOCKET_MODE},
+    status::{self, Cache},
 };
 use rusqlite::Connection;
 
@@ -48,7 +50,7 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// update and the bar's `fetched_at` keeps moving.
 struct Status {
     generation: u64,
-    snapshot: UsageStatusSnapshot,
+    snapshot: UsageStatus,
 }
 
 struct State {
@@ -59,17 +61,24 @@ struct State {
     poll_requested: Mutex<bool>,
     wake_poll: Condvar,
     db: Mutex<Connection>,
+    /// The last good reading per source, shown while its endpoint is down.
+    cache: Mutex<Cache>,
     /// How long the poll loop sleeps between polls.
     poll_interval: Duration,
 }
 
 impl State {
     fn new(db: Connection, poll_interval: Duration) -> Self {
+        let cache = db::latest(&db).unwrap_or_else(|e| {
+            tracing::warn!("reading the last readings: {e:#}");
+            Cache::new()
+        });
         Self {
             status: Mutex::new(Status {
                 generation: 0,
-                snapshot: UsageStatusSnapshot::default(),
+                snapshot: UsageStatus::default(),
             }),
+            cache: Mutex::new(cache),
             updated: Condvar::new(),
             poll_requested: Mutex::new(false),
             wake_poll: Condvar::new(),
@@ -79,7 +88,7 @@ impl State {
     }
 
     /// Record a poll's result as the current status and wake every subscriber.
-    fn publish(&self, snapshot: UsageStatusSnapshot) {
+    fn publish(&self, snapshot: UsageStatus) {
         {
             let mut status = self.status.lock().unwrap();
             status.generation += 1;
@@ -94,7 +103,7 @@ impl State {
 
     /// Block until the status is newer than `seen`, then hand back a copy of it
     /// and the generation it carries.
-    fn status_after(&self, seen: u64) -> (u64, UsageStatusSnapshot) {
+    fn status_after(&self, seen: u64) -> (u64, UsageStatus) {
         let status = self.status.lock().unwrap();
         let status = self
             .updated
@@ -104,7 +113,7 @@ impl State {
     }
 
     /// Same, but gives up after `timeout` and returns whatever is current.
-    fn status_after_or_timeout(&self, seen: u64, timeout: Duration) -> UsageStatusSnapshot {
+    fn status_after_or_timeout(&self, seen: u64, timeout: Duration) -> UsageStatus {
         let status = self.status.lock().unwrap();
         let (status, _) = self
             .updated
@@ -142,20 +151,20 @@ fn main() -> anyhow::Result<()> {
 
     let conn = db::open(&paths.db())?;
 
+    let poll_interval = poll_interval_from_env();
+    let state = Arc::new(State::new(conn, poll_interval));
+
     if once {
         // One poll, forcing the refresh in case the seed token is stale.
-        let outcome = api::poll(&paths.credentials(), &paths.refresh_stamp(), true);
-        if let Some(reading) = &outcome.reading {
-            let _ = db::record(&conn, reading);
-        }
-        println!("{}", serde_json::to_string(&outcome.status)?);
+        poll_and_publish(&paths, &state, true);
+        println!(
+            "{}",
+            serde_json::to_string(&state.status.lock().unwrap().snapshot)?
+        );
         return Ok(());
     }
 
-    let poll_interval = poll_interval_from_env();
     tracing::info!("polling every {}s", poll_interval.as_secs());
-
-    let state = Arc::new(State::new(conn, poll_interval));
 
     // The first poll forces the refresh too, so a freshly-started service has
     // data — and a live token — before anything connects.
@@ -200,27 +209,32 @@ fn poll_interval_from_env() -> Duration {
     }
 }
 
-/// Poll the endpoint, record what came back, and publish it to subscribers.
+/// Poll every provider, record what came back, and publish it to subscribers.
 fn poll_and_publish(paths: &Paths, state: &Arc<State>, force_refresh: bool) {
-    let outcome = api::poll(&paths.credentials(), &paths.refresh_stamp(), force_refresh);
-    if let Some(reading) = &outcome.reading {
-        match state.db.lock() {
-            Ok(conn) => {
-                if let Err(e) = db::record(&conn, reading) {
-                    tracing::warn!("record: {e:#}");
+    let polled = poll::poll_all(paths, force_refresh);
+    let snapshot = {
+        let mut cache = state.cache.lock().unwrap();
+        let conn = state.db.lock().unwrap();
+        for p in &polled.results {
+            match &p.outcome {
+                poll::Outcome::Fresh(reading) => {
+                    if let Err(e) = db::record(&conn, &p.source, &p.label, reading) {
+                        tracing::warn!("record {}: {e:#}", p.source);
+                    }
+                    cache.insert(p.source.clone(), (p.label.clone(), reading.clone()));
+                    tracing::info!(
+                        "{}: session={:.0} weekly={:.0}",
+                        p.source,
+                        reading.session,
+                        reading.weekly
+                    );
                 }
+                other => tracing::info!("{}: {other:?}", p.source),
             }
-            Err(e) => tracing::error!("db lock poisoned: {e}"),
         }
-    }
-    tracing::info!(
-        "poll: ok={} session={}{} weekly={}",
-        outcome.status.ok,
-        outcome.status.session,
-        if outcome.status.stale { " (stale)" } else { "" },
-        outcome.status.weekly,
-    );
-    state.publish(outcome.status);
+        status::build(&polled, &cache, chrono::Local::now())
+    };
+    state.publish(snapshot);
 }
 
 /// Accept connections forever, handing each to its own thread.
@@ -272,7 +286,7 @@ fn stream_status(stream: &UnixStream, state: &Arc<State>) -> anyhow::Result<()> 
     loop {
         let (generation, snapshot) = state.status_after(sent);
         sent = generation;
-        if let Err(e) = write_response(stream, &Response::Status(snapshot.into())) {
+        if let Err(e) = write_response(stream, &Response::Status(snapshot)) {
             tracing::debug!("subscriber gone: {e:#}");
             return Ok(());
         }
@@ -281,18 +295,18 @@ fn stream_status(stream: &UnixStream, state: &Arc<State>) -> anyhow::Result<()> 
 
 fn handle(req: &Request, state: &Arc<State>) -> Response {
     match req {
-        Request::Status => Response::Status(state.status.lock().unwrap().snapshot.clone().into()),
+        Request::Status => Response::Status(state.status.lock().unwrap().snapshot.clone()),
         Request::PollNow => {
             // Wait for the poll we just asked for, so the answer is the fresh
             // reading rather than the one the caller already had.
             let seen = state.generation();
             state.request_poll();
             let snapshot = state.status_after_or_timeout(seen, POLL_NOW_TIMEOUT);
-            Response::Status(snapshot.into())
+            Response::Status(snapshot)
         }
-        Request::Chart { view } => {
+        Request::Chart { source, view } => {
             let conn = state.db.lock().unwrap();
-            match db::query_chart(&conn, view) {
+            match db::query_chart(&conn, source, view) {
                 Ok(chart) => Response::Chart(chart),
                 Err(e) => Response::Error(format!("chart: {e:#}")),
             }

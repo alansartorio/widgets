@@ -1,8 +1,6 @@
 //! claude-usage — the eww pill's data source.
 //!
-//! A thin socket client. Three modes, all printing the same JSON shape the old
-//! `get-claude-usage` script emitted, so the eww widget's `?.field` access
-//! keeps working unchanged:
+//! A thin socket client. Three modes, all printing [`UsageStatus`] as JSON:
 //!
 //!   - `status` (the default) — print the daemon's current status once.
 //!   - `tail` — print a line now and another every time the daemon polls, and
@@ -39,7 +37,7 @@ use claude_usage_core::{
 /// `fallback_matches_struct` below is what keeps the two in step; note
 /// `doCheck = false` in flake.nix, so it runs in the devshell (`cargo test`),
 /// not in the nix build.
-const FALLBACK: &str = r#"{"ok":false,"stale":false,"expired":false,"failed":true,"configured":true,"fetched_at":"","status":0,"session":0,"weekly":0,"session_reset":"","weekly_reset":""}"#;
+const FALLBACK: &str = r#"{"failed":true,"polled_at":"","peak":0,"level":"","tooltip":"","claude":{"source":"","label":"","configured":false,"ok":false,"stale":false,"expired":false,"status":0,"fetched_at":"","session":0,"weekly":0,"session_reset":"","weekly_reset":"","level":"","line":""},"glm":{"source":"","label":"","configured":false,"ok":false,"stale":false,"expired":false,"status":0,"fetched_at":"","session":0,"weekly":0,"session_reset":"","weekly_reset":"","level":"","line":""},"chatgpt":{"source":"","label":"","configured":false,"ok":false,"stale":false,"expired":false,"status":0,"fetched_at":"","session":0,"weekly":0,"session_reset":"","weekly_reset":"","level":"","line":""},"accounts":[]}"#;
 
 /// How long `tail` waits before dialling a daemon that wasn't there.
 const RECONNECT_DELAY: Duration = Duration::from_secs(10);
@@ -145,21 +143,9 @@ mod tests {
     #[test]
     fn fallback_matches_struct() {
         let expected = serde_json::to_string(&UsageStatus {
-            // Nothing was fetched, so the numbers and timestamps are empty;
-            // `failed` is the bar's cue that the CLI couldn't reach the
-            // daemon, and `configured` stays true so the pill still renders
-            // (a false there hides it entirely).
-            ok: false,
-            stale: false,
-            expired: false,
+            // `failed` is the bar's cue that the CLI couldn't reach the daemon.
             failed: true,
-            configured: true,
-            fetched_at: String::new(),
-            status: 0,
-            session: 0,
-            weekly: 0,
-            session_reset: String::new(),
-            weekly_reset: String::new(),
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(

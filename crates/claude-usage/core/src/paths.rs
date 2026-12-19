@@ -31,6 +31,9 @@ pub trait ClaudeUsagePaths {
     fn credentials(&self) -> PathBuf;
     /// The refresh-throttle stamp file.
     fn refresh_stamp(&self) -> PathBuf;
+    /// pi's `auth.json`, for GLM and ChatGPT.
+    fn pi_credentials(&self) -> PathBuf;
+    fn pi_refresh_stamp(&self) -> PathBuf;
 }
 
 impl ClaudeUsagePaths for Paths {
@@ -48,5 +51,13 @@ impl ClaudeUsagePaths for Paths {
 
     fn refresh_stamp(&self) -> PathBuf {
         self.data("refresh.stamp")
+    }
+
+    fn pi_credentials(&self) -> PathBuf {
+        self.data("pi-auth.json")
+    }
+
+    fn pi_refresh_stamp(&self) -> PathBuf {
+        self.data("pi-refresh.stamp")
     }
 }

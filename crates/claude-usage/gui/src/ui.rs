@@ -24,4 +24,8 @@ const USAGE: &str = r#"
     /* The view buttons sit in a row and want breathing room the generic pill
        does not give them. */
     .widgets-head .widgets-button { margin-right: 6px; }
+    .usage-sources .widgets-button { padding: 1px 10px; }
+    .usage-cell { font-size: 12px; }
+    .usage-cell.high { color: #ebcb8b; }
+    .usage-cell.critical { color: #bf616a; }
 "#;

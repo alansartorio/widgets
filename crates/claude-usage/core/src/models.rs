@@ -1,10 +1,7 @@
 //! Data shapes shared between the daemon and its clients.
 //!
-//! [`UsageStatus`] is what the eww pill consumes (the same fields the old
-//! `get-claude-usage` script emitted); [`Chart`], [`Bar`], and [`Session`]
-//! are what the GUI renders (the same shapes the old `claude-usage-history`
-//! script emitted). Keeping them identical lets the eww widget and the GUI
-//! render the same thing the old scripts produced, byte for byte.
+//! [`UsageStatus`] is what the eww pill consumes; [`Chart`], [`Bar`], and
+//! [`Session`] are what the GUI renders for one subscription.
 
 use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
@@ -21,26 +18,62 @@ pub struct UsageReading {
     pub weekly_resets_at: Option<String>,
 }
 
-/// What the eww pill reads. This is the exact shape of the old script's
-/// `Output` struct, so the widget's `?.field` access keeps working unchanged.
-///
-/// `failed` is the bar's own fallback for the CLI not being able to reach the
-/// daemon at all; `stale`/`expired` come from the daemon's last poll; and
-/// `configured` is the only thing that hides the widget entirely (a machine
-/// with no token refresh command configured).
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct UsageStatus {
+/// One subscription as the bar shows it.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct Usage {
+    /// "claude", "glm", "chatgpt-2": what the chart is asked for by.
+    pub source: String,
+    pub label: String,
+    /// False hides it: this machine has no credentials for it.
+    pub configured: bool,
+    /// There are numbers to show, fresh or cached.
     pub ok: bool,
+    /// The numbers are from an earlier poll; `expired`/`status` say why the
+    /// last one failed.
     pub stale: bool,
     pub expired: bool,
-    pub failed: bool,
-    pub configured: bool,
-    pub fetched_at: String,
+    /// The endpoint's HTTP status when it failed, 0 when it didn't answer.
     pub status: u32,
+    /// When the numbers were fetched.
+    pub fetched_at: String,
     pub session: i64,
     pub weekly: i64,
     pub session_reset: String,
     pub weekly_reset: String,
+    /// "", "high" or "critical", the class the bar colours it by.
+    pub level: String,
+    /// Its line in the tooltip.
+    pub line: String,
+}
+
+/// What the eww pill reads.
+///
+/// `failed` is the CLI's own fallback for not reaching the daemon at all.
+/// `chatgpt` is the pool summary: the account in `accounts` with the most
+/// room left, which is the one pi would use next.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+pub struct UsageStatus {
+    pub failed: bool,
+    pub polled_at: String,
+    /// The highest 5h usage among the summaries, for the collapsed ring.
+    pub peak: i64,
+    pub level: String,
+    pub tooltip: String,
+    pub claude: Usage,
+    pub glm: Usage,
+    pub chatgpt: Usage,
+    pub accounts: Vec<Usage>,
+}
+
+impl UsageStatus {
+    /// Every subscription, in the order the popup lists them.
+    pub fn sources(&self) -> Vec<&Usage> {
+        [&self.claude, &self.glm]
+            .into_iter()
+            .chain(&self.accounts)
+            .filter(|u| u.configured)
+            .collect()
+    }
 }
 
 /// A view of the chart the daemon can compute. `Day` is a calendar day (not

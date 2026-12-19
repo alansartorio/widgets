@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use chrono::{Duration, NaiveDate};
 use claude_usage_core::client;
-use claude_usage_core::models::{Chart, View};
+use claude_usage_core::models::{Chart, Usage, UsageStatus, View};
 use claude_usage_core::paths::{ClaudeUsagePaths, Paths};
 use claude_usage_core::proto::{Request, Response};
 use relm4::gtk;
@@ -22,6 +22,12 @@ use crate::ui;
 
 pub struct Popup {
     paths: Paths,
+    /// Which subscription is charted.
+    source: String,
+    /// The daemon's current numbers, for the table above the chart.
+    status: Option<UsageStatus>,
+    /// The table's name buttons, to mark the one being charted.
+    buttons: Vec<(String, gtk::Button)>,
     /// What is being asked for. The chart below is the answer to *this*, so the
     /// two are only ever set together — see [`Popup::show`].
     view: View,
@@ -50,6 +56,8 @@ pub enum PopupMsg {
     Drill(f64),
     /// The pointer moved to this x, or left the chart entirely.
     Hover(Option<f64>),
+    /// Chart this subscription instead, on the same view.
+    Source(String),
     Close,
 }
 
@@ -59,9 +67,26 @@ impl Popup {
     }
 
     /// The header's title, or what to say instead when there was no answer.
-    fn title(&self) -> &str {
-        self.chart()
-            .map_or("no answer", |chart| chart.title.as_str())
+    fn title(&self) -> String {
+        let label = self
+            .status
+            .as_ref()
+            .and_then(|s| s.sources().into_iter().find(|u| u.source == self.source))
+            .map_or(self.source.as_str(), |u| u.label.as_str());
+        match self.chart() {
+            Some(chart) => format!("{label} · {}", chart.title),
+            None => format!("{label} · no answer"),
+        }
+    }
+
+    fn mark_selected(&self) {
+        for (source, button) in &self.buttons {
+            if *source == self.source {
+                button.add_css_class("primary");
+            } else {
+                button.remove_css_class("primary");
+            }
+        }
     }
 
     /// Whether a day is showing. Navigation only makes sense from one: the month
@@ -98,7 +123,11 @@ impl Popup {
     /// click — a command would buy an intermediate "loading" state nobody would
     /// see.
     fn show(&mut self, view: View) {
-        self.chart = match client::request(&self.paths, &Request::Chart { view: view.clone() }) {
+        let request = Request::Chart {
+            source: self.source.clone(),
+            view: view.clone(),
+        };
+        self.chart = match client::request(&self.paths, &request) {
             Ok(Response::Chart(chart)) => Some(Rc::new(chart)),
             Ok(other) => {
                 eprintln!("claude-usage-gui: unexpected response: {other:?}");
@@ -136,7 +165,7 @@ impl Component for Popup {
 
     view! {
         gtk::Window {
-            set_title: Some("Claude usage"),
+            set_title: Some("LLM usage"),
 
             // A layer surface has no titlebar to close from, and Escape is the
             // reflex for a popup. Needs the keyboard mode `ui::place` sets, or no
@@ -200,7 +229,7 @@ impl Component for Popup {
                         add_css_class: "widgets-title",
                         set_margin_start: 4,
                         #[watch]
-                        set_label: model.title(),
+                        set_label: &model.title(),
                     },
 
                     // Pushes the close button to the far edge.
@@ -211,6 +240,14 @@ impl Component for Popup {
                         add_css_class: "widgets-button",
                         connect_clicked => PopupMsg::Close,
                     },
+                },
+
+                #[name(sources)]
+                gtk::Grid {
+                    add_css_class: "usage-sources",
+                    set_column_spacing: 10,
+                    set_row_spacing: 4,
+                    set_margin_bottom: 10,
                 },
 
                 #[name(area)]
@@ -251,9 +288,22 @@ impl Component for Popup {
         ui::place(&root);
         ui::load_css();
 
+        let paths = Paths::from_env();
+        let status = match client::request(&paths, &Request::Status) {
+            Ok(Response::Status(status)) => Some(status),
+            _ => None,
+        };
+        let source = status
+            .as_ref()
+            .and_then(|s| s.sources().first().map(|u| u.source.clone()))
+            .unwrap_or_else(|| "claude".into());
+
         let today = View::today();
         let mut model = Popup {
-            paths: Paths::from_env(),
+            paths,
+            source,
+            status,
+            buttons: Vec::new(),
             view: today.clone(),
             chart: None,
             hover: None,
@@ -261,6 +311,16 @@ impl Component for Popup {
         model.show(today);
 
         let widgets = view_output!();
+        if let Some(status) = &model.status {
+            for (row, usage) in status.sources().into_iter().enumerate() {
+                let button = source_row(&widgets.sources, row as i32, usage);
+                let source = usage.source.clone();
+                let sender = sender.clone();
+                button.connect_clicked(move |_| sender.input(PopupMsg::Source(source.clone())));
+                model.buttons.push((usage.source.clone(), button));
+            }
+        }
+        model.mark_selected();
         // The first frame. `post_view` covers every one after it, but the macro
         // does not run it as part of building the widgets.
         paint(&widgets.area, &model);
@@ -287,6 +347,11 @@ impl Component for Popup {
                     self.show(View::Day(day));
                 }
             }
+            PopupMsg::Source(source) => {
+                self.source = source;
+                self.mark_selected();
+                self.show(self.view.clone());
+            }
             PopupMsg::Hover(x) => {
                 self.hover = x
                     .zip(self.chart())
@@ -299,6 +364,57 @@ impl Component for Popup {
     fn post_view(&self) {
         paint(&widgets.area, self);
     }
+}
+
+/// One subscription's row in the table: a button to chart it, then its numbers.
+fn source_row(grid: &gtk::Grid, row: i32, usage: &Usage) -> gtk::Button {
+    let button = gtk::Button::with_label(&usage.label);
+    button.add_css_class("widgets-button");
+    button.set_halign(gtk::Align::Start);
+    button.set_tooltip_text(Some(&usage.line));
+    grid.attach(&button, 0, row, 1, 1);
+
+    let cells: Vec<String> = if usage.ok {
+        let reset = |r: &str| {
+            if r.is_empty() {
+                String::new()
+            } else {
+                format!("→ {r}")
+            }
+        };
+        vec![
+            format!("5h {}%", usage.session),
+            reset(&usage.session_reset),
+            format!("7d {}%", usage.weekly),
+            reset(&usage.weekly_reset),
+            if usage.stale {
+                format!("cached {}", usage.fetched_at)
+            } else {
+                String::new()
+            },
+        ]
+    } else {
+        vec![
+            usage
+                .line
+                .split_once(": ")
+                .map_or("", |(_, why)| why)
+                .to_string(),
+        ]
+    };
+    for (column, text) in cells.iter().enumerate() {
+        let label = gtk::Label::new(Some(text));
+        label.set_xalign(0.0);
+        label.add_css_class("usage-cell");
+        if !usage.level.is_empty() {
+            label.add_css_class(&usage.level);
+        }
+        if usage.stale || column == 1 || column == 3 {
+            label.add_css_class("widgets-dim");
+        }
+        grid.attach(&label, column as i32 + 1, row, 1, 1);
+    }
+    button
 }
 
 /// Hand the canvas a closure that draws the current state, and ask for a frame.

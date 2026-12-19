@@ -42,8 +42,8 @@ use crate::models::{Chart, UsageStatus, View};
 pub enum Request {
     /// The pill's data: the last poll's status. One frame, then close.
     Status,
-    /// The chart for a day or the last 30 days. One frame, then close.
-    Chart { view: View },
+    /// One source's chart for a day or the last 30 days. One frame, then close.
+    Chart { source: String, view: View },
     /// Stream the status instead of asking for it. The daemon answers with the
     /// current snapshot straight away and then writes another frame each time
     /// a poll lands, until the client goes away.
@@ -55,6 +55,7 @@ pub enum Request {
 }
 
 /// The daemon's reply.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub enum Response {
     Status(UsageStatus),

@@ -29,7 +29,7 @@ let
 in
 {
   options.services.claude-usage = {
-    enable = lib.mkEnableOption "Claude Code usage tracker (daemon + CLI + GUI)";
+    enable = lib.mkEnableOption "LLM subscription usage tracker for Claude, GLM and ChatGPT (daemon + CLI + GUI)";
 
     packages = lib.mkOption {
       description = "The three binaries. They default to this flake's own.";
@@ -85,6 +85,20 @@ in
       '';
     };
 
+    piAuthRefreshCommand = lib.mkOption {
+      type = lib.types.str;
+      default = "";
+      example = "ssh -o BatchMode=yes workstation.local pi";
+      description = ''
+        Shell command whose stdout is pi's `~/.pi/agent/auth.json`, or
+        `{"auth": <auth.json>, "subscriptions": <multi-pass subscriptions>}` to
+        label the ChatGPT accounts. The daemon polls z.ai's GLM coding plan
+        (`zai` key) and every `openai-codex*` account in it, and persists it to
+        ${dataDir}/pi-auth.json. Empty leaves GLM and ChatGPT off unless that
+        file is placed by hand. Refresh tokens are never used, so strip them.
+      '';
+    };
+
     pollInterval = lib.mkOption {
       type = lib.types.ints.positive;
       default = 300;
@@ -117,7 +131,7 @@ in
       users.groups.${group}.members = cfg.socketGroupMembers;
 
       systemd.services.claude-usage-daemon = {
-        description = "Claude Code usage tracker — polls the endpoint and serves a control socket";
+        description = "LLM usage tracker — polls Claude, GLM and ChatGPT and serves a control socket";
         wantedBy = [ "multi-user.target" ];
         after = [ "network-online.target" ];
         wants = [ "network-online.target" ];
@@ -147,6 +161,7 @@ in
         # is emitted unquoted and gets truncated at the first space.
         environment = {
           CLAUDE_USAGE_REFRESH_COMMAND = cfg.tokenRefreshCommand;
+          CLAUDE_USAGE_PI_REFRESH_COMMAND = cfg.piAuthRefreshCommand;
           CLAUDE_USAGE_POLL_INTERVAL = toString cfg.pollInterval;
         };
       };
