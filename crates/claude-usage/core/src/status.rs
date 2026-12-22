@@ -131,8 +131,10 @@ fn usage(
     finish(u)
 }
 
-/// The ChatGPT pool: the mean of its accounts, resetting when the first of
-/// them does.
+/// The ChatGPT pool: an account is usable only while both its windows have
+/// headroom, so `session` is the least blocked account's max(session, weekly)
+/// and `session_reset` is when the pool next becomes usable. `weekly` stays
+/// the mean, the weekly budget left across the pool.
 fn pool(accounts: &[Usage], cache: &Cache, now: DateTime<Local>) -> Usage {
     let counted: Vec<&Usage> = accounts.iter().filter(|a| a.ok).collect();
     let Some(first) = counted.first().copied().or(accounts.first()) else {
@@ -159,19 +161,54 @@ fn pool(accounts: &[Usage], cache: &Cache, now: DateTime<Local>) -> Usage {
             .map(|t| t.format(format).to_string())
             .unwrap_or_default()
     };
+    let blocked = |a: &Usage| a.session >= 100 || a.weekly >= 100;
+    let session_reset = if counted.iter().all(|a| blocked(a)) {
+        counted
+            .iter()
+            .filter_map(|a| {
+                let (_, r) = cache.get(&a.source)?;
+                let at = |hit: bool, stamp: &Option<String>| {
+                    if hit {
+                        stamp.as_deref().and_then(local).map(Some)
+                    } else {
+                        Some(None)
+                    }
+                };
+                let session = at(a.session >= 100, &r.session_resets_at)?;
+                let weekly = at(a.weekly >= 100, &r.weekly_resets_at)?;
+                session.max(weekly)
+            })
+            .filter(|t| *t > now)
+            .min()
+            .map(|t| {
+                if t.date_naive() == now.date_naive() {
+                    t.format("%H:%M")
+                } else {
+                    t.format("%b %d %H:%M")
+                }
+                .to_string()
+            })
+            .unwrap_or_default()
+    } else {
+        next_reset(|r| r.session_resets_at.as_deref(), "%H:%M")
+    };
     let stale = counted.iter().find(|a| a.stale);
     finish(Usage {
         source: CHATGPT_PREFIX.into(),
-        label: format!("ChatGPT (mean of {})", counted.len()),
+        label: format!("ChatGPT (best of {})", counted.len()),
         configured: true,
         ok: true,
         stale: stale.is_some(),
         expired: stale.is_some_and(|a| a.expired),
         status: stale.map_or(0, |a| a.status),
         fetched_at: stale.map_or(first.fetched_at.clone(), |a| a.fetched_at.clone()),
-        session: mean(|a| a.session),
+        session: counted
+            .iter()
+            .map(|a| a.session.max(a.weekly))
+            .min()
+            .unwrap_or(0),
         weekly: mean(|a| a.weekly),
-        session_reset: next_reset(|r| r.session_resets_at.as_deref(), "%H:%M"),
+        session_reset,
         weekly_reset: next_reset(|r| r.weekly_resets_at.as_deref(), "%b %d"),
         ..Default::default()
     })
@@ -358,7 +395,7 @@ mod tests {
     }
 
     #[test]
-    fn the_pool_is_the_mean_of_its_accounts() {
+    fn the_pool_reads_its_least_blocked_account() {
         let now = Local.with_ymd_and_hms(2026, 12, 19, 12, 0, 0).unwrap();
         let mut cache = Cache::new();
         for (source, session) in [("chatgpt-2", 64.0), ("chatgpt-3", 5.0), ("chatgpt-4", 0.0)] {
@@ -378,11 +415,88 @@ mod tests {
         };
         let status = build(&poll, &cache, now);
         assert_eq!(status.accounts.len(), 3);
-        assert_eq!(status.chatgpt.label, "ChatGPT (mean of 3)");
-        assert_eq!((status.chatgpt.session, status.chatgpt.weekly), (23, 10));
+        assert_eq!(status.chatgpt.label, "ChatGPT (best of 3)");
+        assert_eq!((status.chatgpt.session, status.chatgpt.weekly), (10, 10));
         assert_eq!(status.chatgpt.session_reset, "14:00");
-        // chatgpt-4 is only cached, so the mean is partly stale.
+        // chatgpt-4 is only cached, so the pool is partly stale.
         assert!(status.chatgpt.stale && status.chatgpt.expired);
+    }
+
+    fn pool_of(now: DateTime<Local>, accounts: &[(&str, f64, f64, i64, i64)]) -> UsageStatus {
+        let mut cache = Cache::new();
+        for &(source, session, weekly, session_hours, weekly_hours) in accounts {
+            cache.insert(
+                source.into(),
+                (
+                    source.into(),
+                    UsageReading {
+                        at: now.timestamp(),
+                        session,
+                        weekly,
+                        session_resets_at: Some(
+                            (now + Duration::hours(session_hours)).to_rfc3339(),
+                        ),
+                        weekly_resets_at: Some((now + Duration::hours(weekly_hours)).to_rfc3339()),
+                    },
+                ),
+            );
+        }
+        let poll = Poll {
+            claude_configured: false,
+            disabled: Disabled::default(),
+            results: cache
+                .iter()
+                .map(|(s, (_, r))| polled(s, Outcome::Fresh(r.clone())))
+                .collect(),
+        };
+        build(&poll, &cache, now)
+    }
+
+    #[test]
+    fn a_pool_with_every_account_blocked_is_full() {
+        let now = Local.with_ymd_and_hms(2026, 12, 19, 12, 0, 0).unwrap();
+        let status = pool_of(
+            now,
+            &[
+                ("chatgpt-2", 0.0, 100.0, 5, 48),
+                ("chatgpt-3", 100.0, 60.0, 3, 96),
+                ("chatgpt-4", 100.0, 100.0, 1, 24),
+            ],
+        );
+        assert_eq!(status.chatgpt.label, "ChatGPT (best of 3)");
+        assert_eq!((status.chatgpt.session, status.chatgpt.weekly), (100, 87));
+        // chatgpt-3 frees up when its session resets; the others wait on their week.
+        assert_eq!(status.chatgpt.session_reset, "15:00");
+        assert_eq!(status.chatgpt.level, "critical");
+        assert_eq!(status.peak, 100);
+    }
+
+    #[test]
+    fn a_blocked_pool_resetting_another_day_shows_the_date() {
+        let now = Local.with_ymd_and_hms(2026, 12, 19, 12, 0, 0).unwrap();
+        let status = pool_of(
+            now,
+            &[
+                ("chatgpt-2", 0.0, 100.0, 5, 48),
+                ("chatgpt-3", 100.0, 100.0, 3, 96),
+            ],
+        );
+        assert_eq!(status.chatgpt.session, 100);
+        assert_eq!(status.chatgpt.session_reset, "Dec 21 12:00");
+    }
+
+    #[test]
+    fn a_pool_with_a_usable_account_reads_that_one() {
+        let now = Local.with_ymd_and_hms(2026, 12, 19, 12, 0, 0).unwrap();
+        let status = pool_of(
+            now,
+            &[
+                ("chatgpt-2", 0.0, 100.0, 5, 48),
+                ("chatgpt-3", 30.0, 70.0, 3, 96),
+            ],
+        );
+        assert_eq!((status.chatgpt.session, status.chatgpt.weekly), (70, 85));
+        assert_eq!(status.chatgpt.session_reset, "15:00");
     }
 
     #[test]
